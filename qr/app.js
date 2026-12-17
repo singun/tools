@@ -73,6 +73,10 @@
 
   const offscreenCanvas = document.createElement('canvas');
   const offscreenCtx = offscreenCanvas.getContext('2d', { willReadFrequently: true });
+  const stepCanvas = document.createElement('canvas');
+  const stepCtx = stepCanvas.getContext('2d', { willReadFrequently: true });
+  const toggleCanvas = document.createElement('canvas');
+  const toggleCtx = toggleCanvas.getContext('2d', { willReadFrequently: true });
 
   // -----------------------------
   // 테마 전환 (라이트 / 다크)
@@ -439,6 +443,77 @@
   // -----------------------------
   // 이미지 업로드 / 드롭 / 붙여넣기 디코딩
   // -----------------------------
+  function drawStepDownscaled(img, nw, nh, targetW, targetH, padding) {
+    let source = img;
+    let curW = nw;
+    let curH = nh;
+
+    // iOS Safari WebKit의 단번 축소 시 발생하는 엘리어싱을 막기 위해 2배 이상 큰 경우 절반씩 단계적 축소
+    if (curW > targetW * 2 || curH > targetH * 2) {
+      while (curW * 0.5 >= targetW && curH * 0.5 >= targetH) {
+        const nextW = Math.max(targetW, Math.round(curW * 0.5));
+        const nextH = Math.max(targetH, Math.round(curH * 0.5));
+
+        if (source === img) {
+          stepCanvas.width = nextW;
+          stepCanvas.height = nextH;
+          stepCtx.imageSmoothingEnabled = true;
+          stepCtx.imageSmoothingQuality = 'high';
+          stepCtx.drawImage(source, 0, 0, curW, curH, 0, 0, nextW, nextH);
+          source = stepCanvas;
+        } else if (source === stepCanvas) {
+          toggleCanvas.width = nextW;
+          toggleCanvas.height = nextH;
+          toggleCtx.imageSmoothingEnabled = true;
+          toggleCtx.imageSmoothingQuality = 'high';
+          toggleCtx.drawImage(source, 0, 0, curW, curH, 0, 0, nextW, nextH);
+          source = toggleCanvas;
+        } else {
+          stepCanvas.width = nextW;
+          stepCanvas.height = nextH;
+          stepCtx.imageSmoothingEnabled = true;
+          stepCtx.imageSmoothingQuality = 'high';
+          stepCtx.drawImage(source, 0, 0, curW, curH, 0, 0, nextW, nextH);
+          source = stepCanvas;
+        }
+        curW = nextW;
+        curH = nextH;
+      }
+    }
+
+    offscreenCanvas.width = targetW + padding * 2;
+    offscreenCanvas.height = targetH + padding * 2;
+    offscreenCtx.fillStyle = '#ffffff';
+    offscreenCtx.fillRect(0, 0, offscreenCanvas.width, offscreenCanvas.height);
+    offscreenCtx.imageSmoothingEnabled = true;
+    offscreenCtx.imageSmoothingQuality = 'high';
+    offscreenCtx.drawImage(source, 0, 0, curW, curH, padding, padding, targetW, targetH);
+
+    return offscreenCtx.getImageData(0, 0, offscreenCanvas.width, offscreenCanvas.height);
+  }
+
+  function boostGrayscaleContrast(imageData) {
+    const data = new Uint8ClampedArray(imageData.data);
+    let minLum = 255;
+    let maxLum = 0;
+
+    for (let i = 0; i < data.length; i += 4) {
+      const lum = Math.round(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
+      if (lum < minLum) minLum = lum;
+      if (lum > maxLum) maxLum = lum;
+    }
+
+    const range = Math.max(1, maxLum - minLum);
+    for (let i = 0; i < data.length; i += 4) {
+      const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+      const stretched = Math.max(0, Math.min(255, Math.round(((lum - minLum) / range) * 255)));
+      data[i] = stretched;
+      data[i + 1] = stretched;
+      data[i + 2] = stretched;
+    }
+    return data;
+  }
+
   function decodeLoadedImage(img) {
     const nw = img.naturalWidth || img.width;
     const nh = img.naturalHeight || img.height;
@@ -446,25 +521,36 @@
 
     // 꽉 찬 크롭 QR도 안정적으로 인식되도록 흰색 여백(quiet zone)을 추가해 여러 스케일로 시도
     const maxDim = Math.max(nw, nh);
-    const candidateTargets = [1200, 800, 1800, 600, 2400];
-    if (maxDim <= 3200 && !candidateTargets.includes(maxDim)) {
+    const candidateTargets = [1000, 800, 1200, 640, 1600, 2200];
+    if (maxDim <= 2800 && !candidateTargets.includes(maxDim)) {
       candidateTargets.push(maxDim);
     }
+
+    const cachedFrames = [];
+    const padding = 24;
 
     for (const targetMax of candidateTargets) {
       const scale = Math.min(1, targetMax / maxDim);
       const drawW = Math.max(1, Math.round(nw * scale));
       const drawH = Math.max(1, Math.round(nh * scale));
-      const padding = 24;
 
-      offscreenCanvas.width = drawW + padding * 2;
-      offscreenCanvas.height = drawH + padding * 2;
-      offscreenCtx.fillStyle = '#ffffff';
-      offscreenCtx.fillRect(0, 0, offscreenCanvas.width, offscreenCanvas.height);
-      offscreenCtx.drawImage(img, padding, padding, drawW, drawH);
+      const imageData = drawStepDownscaled(img, nw, nh, drawW, drawH, padding);
+      const code = window.jsQR(imageData.data, imageData.width, imageData.height, {
+        inversionAttempts: 'attemptBoth',
+      });
+      if (code && code.data) {
+        return code.data;
+      }
 
-      const imageData = offscreenCtx.getImageData(0, 0, offscreenCanvas.width, offscreenCanvas.height);
-      const code = window.jsQR(imageData.data, offscreenCanvas.width, offscreenCanvas.height, {
+      if (targetMax <= 1200) {
+        cachedFrames.push(imageData);
+      }
+    }
+
+    // 어둡거나 붉은 카페 조명 사진 대비 그레이스케일 대비 보정 재시도
+    for (const frame of cachedFrames) {
+      const boosted = boostGrayscaleContrast(frame);
+      const code = window.jsQR(boosted, frame.width, frame.height, {
         inversionAttempts: 'attemptBoth',
       });
       if (code && code.data) {
@@ -673,6 +759,8 @@
   fileInput.addEventListener('change', (e) => {
     const file = e.target.files && e.target.files[0];
     handleImageFile(file);
+    // 동일 이미지 재선택 시에도 change 이벤트가 동작하도록 초기화
+    e.target.value = '';
   });
 
   dropzone.addEventListener('dragover', (e) => {
